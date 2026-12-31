@@ -1,0 +1,77 @@
+name: Update the AI launch list
+
+on:
+  schedule:
+    - cron: "17 6 * * *"   # every day, 06:17 UTC (GitHub may start it later on busy days)
+  workflow_dispatch:        # the "Run workflow" button
+
+# Nothing is allowed by default. The job below gets one right: write to this repository.
+permissions: {}
+
+# Two runs at once: the second one waits for the first.
+concurrency:
+  group: update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write       # save the list and make the weekly release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The newest state of the branch, not the state when this run was put in the queue.
+          # Otherwise a run that had to wait could not save its work.
+          ref: ${{ github.ref_name }}
+          # The steps that read web pages do not get the key to this repository.
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Test
+        run: python -m unittest discover -s tests
+
+      - name: Read the official pages
+        run: python collect.py
+
+      # GitHub switches off scheduled workflows in public repositories after
+      # 60 days without repository activity. Launches change the list almost
+      # daily; if nothing changed for 45 days, leave a small sign of life.
+      - name: Keep the schedule alive
+        run: |
+          age=$(( ($(date +%s) - $(git log -1 --format=%ct)) / 86400 ))
+          if [ "$age" -ge 45 ]; then date -u +%F > heartbeat.txt; fi
+
+      - name: Save if something changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add LATEST.md latest.json archive
+          if [ -f heartbeat.txt ]; then git add heartbeat.txt; fi
+          if git diff --cached --quiet; then
+            echo "Nothing new."
+          else
+            git commit -m "Update launch list $(date -u +%F)"
+            gh auth setup-git
+            git push
+          fi
+
+      # One release for each finished week (Monday to Sunday, UTC). It is made on Monday;
+      # if Monday's run failed, the next day catches up. Watchers get one email.
+      - name: Weekly release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python collect.py --release-info > "$RUNNER_TEMP/release.txt"
+          mapfile -t info < "$RUNNER_TEMP/release.txt"
+          if [ "${#info[@]}" -ne 3 ]; then echo "No list for last week yet."; exit 0; fi
+          if gh release view "${info[0]}" >/dev/null 2>&1; then
+            echo "The release ${info[0]} already exists."
+          else
+            gh release create "${info[0]}" --title "${info[1]}" --notes-file "${info[2]}" --target "$(git rev-parse HEAD)"
+          fi
